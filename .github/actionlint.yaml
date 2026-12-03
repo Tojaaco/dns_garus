@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - test_garus
+    - prod_garus

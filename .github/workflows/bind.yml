@@ -15,12 +15,28 @@ on:
     branches: [main]
   schedule:
     - cron: '37 3 * * 2'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Unikalny tag istniejącego obrazu
+        required: true
+        type: string
+      srodowisko:
+        description: Środowisko docelowe
+        required: true
+        type: choice
+        options: [Testowe, Produkcyjne]
+      test_run_id:
+        description: ID przebiegu z udanym TEST dla tego tagu (wymagane dla PROD)
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   dockerfile:
+    if: github.event_name != 'workflow_dispatch'
     name: Analiza Dockerfile
     runs-on: ubuntu-latest
     steps:
@@ -32,6 +48,7 @@ jobs:
           dockerfile: Dockerfile
 
   strefy:
+    if: github.event_name != 'workflow_dispatch'
     name: Strefa ${{ matrix.zone }}
     runs-on: ubuntu-latest
     strategy:
@@ -62,3 +79,157 @@ jobs:
           ZONE: ${{ matrix.zone }}
           ZONE_FILE: ${{ matrix.file }}
         run: bash sprawdz-przyrost-soa.sh "$BASE_SHA" "$ZONE" "$ZONE_FILE" garus-bind-ci
+
+  publikacja:
+    name: Budowa i publikacja obrazu
+    needs: [dockerfile, strefy]
+    if: >-
+      vars.DOCKERHUB_LOGIN != '' &&
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')) ||
+       (github.event_name == 'schedule' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    concurrency: garus-bind-publikacja
+    outputs:
+      tag: ${{ steps.obraz.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Sprawdzenie i wyznaczenie tagów
+        id: obraz
+        env:
+          DOCKERHUB_LOGIN: ${{ vars.DOCKERHUB_LOGIN }}
+        run: |
+          set -euo pipefail
+          [[ $DOCKERHUB_LOGIN =~ ^[a-z0-9][a-z0-9_-]+$ ]]
+          image="$DOCKERHUB_LOGIN/dns_garus"
+          tag="b$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:8}"
+          aliases=(latest)
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            git merge-base --is-ancestor HEAD origin/main
+            aliases=("${GITHUB_REF_NAME#v}")
+          fi
+          for candidate in "$tag" "${aliases[@]}"; do
+            [[ $candidate == latest ]] && continue
+            status=$(curl --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_code}' \
+                "https://hub.docker.com/v2/repositories/$image/tags/$candidate/")
+            if [[ $status != 404 ]]; then
+              printf 'Odmowa publikacji tagu %s: Docker Hub zwrócił HTTP %s, oczekiwano braku tagu.\n' "$candidate" "$status" >&2
+              exit 1
+            fi
+          done
+          {
+            printf 'tag=%s\ntags<<EOT\n' "$tag"
+            printf '%s:%s\n' "$image" "$tag"
+            for alias in "${aliases[@]}"; do printf '%s:%s\n' "$image" "$alias"; done
+            printf 'EOT\n'
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_LOGIN }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          pull: true
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: ${{ github.event_name != 'schedule' && 'type=gha,scope=garus-bind' || '' }}
+          cache-to: ${{ github.event_name != 'schedule' && 'type=gha,mode=max,scope=garus-bind' || '' }}
+          tags: ${{ steps.obraz.outputs.tags }}
+
+  wybor:
+    name: Wybór istniejącego obrazu
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.obraz.outputs.tag }}
+    steps:
+      - name: Sprawdzenie tagu i wyniku wcześniejszego TEST
+        id: obraz
+        env:
+          DOCKERHUB_LOGIN: ${{ vars.DOCKERHUB_LOGIN }}
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ inputs.srodowisko }}
+          TEST_RUN_ID: ${{ inputs.test_run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $DOCKERHUB_LOGIN =~ ^[a-z0-9][a-z0-9_-]+$ ]]
+          [[ $TAG =~ ^b[0-9]+-[0-9a-f]{8}$ ]]
+          [[ $TARGET == Testowe || $TARGET == Produkcyjne ]]
+          curl --silent --show-error --fail --max-time 20 --output /dev/null \
+              "https://hub.docker.com/v2/repositories/$DOCKERHUB_LOGIN/dns_garus/tags/$TAG/"
+          if [[ $TARGET == Produkcyjne ]]; then
+            [[ $TEST_RUN_ID =~ ^[0-9]+$ ]]
+            run="repos/$GITHUB_REPOSITORY/actions/runs/$TEST_RUN_ID"
+            gh api "$run" | jq -e --arg repo "$GITHUB_REPOSITORY" '
+                .head_repository.full_name == $repo and .head_branch == "main" and
+                (.event | IN("push", "schedule", "workflow_dispatch")) and
+                (.path | split("@")[0]) == ".github/workflows/bind.yml"
+            ' >/dev/null
+            gh api "$run/jobs?filter=all" | jq -e 'any(.jobs[]; .name == "Wdrożenie i test TEST" and .conclusion == "success")' >/dev/null
+            gh api "$run/artifacts?name=tested-$TAG" | jq -e --arg tag "$TAG" '
+                any(.artifacts[]; .name == ("tested-" + $tag) and (.expired | not))
+            ' >/dev/null
+            printf 'Poprzedni TEST tagu %s: %s/%s/actions/runs/%s\n' "$TAG" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$TEST_RUN_ID"
+          fi
+          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Wdrożenie i test TEST
+    needs: [publikacja, wybor]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      ((needs.publikacja.result == 'success' && (github.event_name == 'push' || github.event_name == 'schedule')) ||
+       (needs.wybor.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.srodowisko == 'Testowe'))
+    runs-on: [self-hosted, test_garus]
+    environment: Testowe
+    concurrency: garus-bind-test
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Wdrożenie i weryfikacja BIND
+        env:
+          IMAGE: ${{ vars.DOCKERHUB_LOGIN }}/dns_garus
+          TAG: ${{ needs.publikacja.outputs.tag || needs.wybor.outputs.tag }}
+          DNS_SERVER: ${{ vars.DNS_SERVER }}
+        run: |
+          bash wdroz-bind.sh TEST "$IMAGE" "$TAG" "$DNS_SERVER"
+          printf '%s\n' "$IMAGE:$TAG" > bind-test.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-${{ needs.publikacja.outputs.tag || needs.wybor.outputs.tag }}
+          path: bind-test.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  prod:
+    name: Wdrożenie i test PROD
+    needs: [publikacja, wybor, test]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'push' && needs.publikacja.result == 'success' && needs.test.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && needs.wybor.result == 'success' && inputs.srodowisko == 'Produkcyjne'))
+    runs-on: [self-hosted, prod_garus]
+    environment: Produkcyjne
+    concurrency: garus-bind-prod
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Wdrożenie i weryfikacja BIND
+        env:
+          IMAGE: ${{ vars.DOCKERHUB_LOGIN }}/dns_garus
+          TAG: ${{ needs.publikacja.outputs.tag || needs.wybor.outputs.tag }}
+          DNS_SERVER: ${{ vars.DNS_SERVER }}
+        run: bash wdroz-bind.sh PROD "$IMAGE" "$TAG" "$DNS_SERVER"
