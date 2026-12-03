@@ -1,0 +1,19 @@
+; Strefa odwrotna 60.168.192.in-addr.arpa (sieć 192.168.60.0/24)
+;
+; UWAGA: przy KAŻDEJ zmianie tego pliku należy zwiększyć numer seryjny (Serial)!
+$TTL 300
+@   IN  SOA ns1.garus.lan. admin.garus.lan. (
+            2026120301 ; Serial
+            3600       ; Refresh
+            600        ; Retry
+            604800     ; Expire
+            60 )       ; Negative Cache TTL
+;
+@                   IN  NS      ns1.garus.lan.
+;
+; Ostatni oktet adresu IP -> nazwa hosta
+11	IN  PTR     jenkins.garus.lan.
+12	IN  PTR     agent.garus.lan.
+13	IN  PTR     test.garus.lan.
+14	IN  PTR     prod.garus.lan.
+15	IN  PTR     agh.garus.lan.
