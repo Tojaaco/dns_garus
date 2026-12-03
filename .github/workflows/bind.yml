@@ -1,0 +1,64 @@
+name: BIND GarusNet
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*.*.*']
+    paths:
+      - 'bind-config/**'
+      - Dockerfile
+      - .dockerignore
+      - docker-compose.yml
+      - '*.sh'
+      - '.github/workflows/**'
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '37 3 * * 2'
+
+permissions:
+  contents: read
+
+jobs:
+  dockerfile:
+    name: Analiza Dockerfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+
+  strefy:
+    name: Strefa ${{ matrix.zone }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - zone: garus.lan
+            file: db.garus.lan
+          - zone: 60.168.192.in-addr.arpa
+            file: db.60.168.192
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Sprawdzenie konfiguracji i strefy
+        env:
+          ZONE: ${{ matrix.zone }}
+          ZONE_FILE: ${{ matrix.file }}
+        run: |
+          docker build --pull -t garus-bind-ci .
+          docker run --rm garus-bind-ci named-checkconf /etc/bind/named.conf
+          docker run --rm garus-bind-ci named-checkzone "$ZONE" "/etc/bind/$ZONE_FILE"
+      - name: Porównanie SOA ze stanem przed zmianą
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ZONE: ${{ matrix.zone }}
+          ZONE_FILE: ${{ matrix.file }}
+        run: bash sprawdz-przyrost-soa.sh "$BASE_SHA" "$ZONE" "$ZONE_FILE" garus-bind-ci
