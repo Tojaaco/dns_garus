@@ -1,5 +1,7 @@
 # Serwer DNS firmy GarusNet (repozytorium `dns_garus`)
 
+[![BIND GarusNet - status main](https://github.com/Tojaaco/dns_garus/actions/workflows/bind.yml/badge.svg?branch=main)](https://github.com/Tojaaco/dns_garus/actions/workflows/bind.yml?query=branch%3Amain)
+
 Autorytatywny serwer DNS (BIND 9) w kontenerze Docker dla strefy `garus.lan` oraz
 strefy odwrotnej `60.168.192.in-addr.arpa`. Przepływy GitHub Actions są częścią
 projektu do samodzielnego wykonania.
