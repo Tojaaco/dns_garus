@@ -91,6 +91,7 @@ jobs:
     concurrency: garus-bind-publikacja
     outputs:
       tag: ${{ steps.obraz.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -132,6 +133,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
+        id: push
         with:
           context: .
           push: true
@@ -140,6 +142,39 @@ jobs:
           cache-from: ${{ github.event_name != 'schedule' && 'type=gha,scope=garus-bind' || '' }}
           cache-to: ${{ github.event_name != 'schedule' && 'type=gha,mode=max,scope=garus-bind' || '' }}
           tags: ${{ steps.obraz.outputs.tags }}
+
+  wydanie:
+    name: GitHub Release obrazu DNS
+    needs: publikacja
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ${{ vars.DOCKERHUB_LOGIN }}/dns_garus
+      IMAGE_TAG: ${{ needs.publikacja.outputs.tag }}
+      DIGEST: ${{ needs.publikacja.outputs.digest }}
+    steps:
+      - name: Opublikuj wydanie dla zweryfikowanego tagu
+        run: |
+          set -euo pipefail
+          version='(0|[1-9][0-9]*)'
+          [[ $GITHUB_REF_NAME =~ ^v${version}\.${version}\.${version}$ ]]
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          [[ $IMAGE_TAG =~ ^b[0-9]+-[0-9a-f]{8}$ ]]
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          actual=$(docker buildx imagetools inspect "$IMAGE:$IMAGE_TAG" --format '{{json .Manifest}}' | jq -er .digest)
+          semver=$(docker buildx imagetools inspect "$IMAGE:${GITHUB_REF_NAME#v}" --format '{{json .Manifest}}' | jq -er .digest)
+          [[ $actual == "$DIGEST" && $semver == "$DIGEST" ]]
+          {
+            printf 'Commit: `%s`\n\n' "$GITHUB_SHA"
+            printf 'Obraz: `%s@%s`\n\n' "$IMAGE" "$DIGEST"
+            printf 'Tag obrazu: `%s`.\n\n' "$IMAGE_TAG"
+            printf 'Przebieg walidacji i publikacji: %s/%s/actions/runs/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+          } > release-notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "GarusNet DNS $GITHUB_REF_NAME" --notes-file release-notes.md
 
   wybor:
     name: Wybór istniejącego obrazu
