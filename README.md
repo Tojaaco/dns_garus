@@ -67,3 +67,7 @@ TEST i PROD zawsze trafia jawnie wskazany, przetestowany obraz.
 ## Do wykonania samodzielnie (nie ma w tym repozytorium)
 
 - przepływy w katalogu `.github/workflows/` (CI, CD, wycofanie zmian) - Część 3 projektu.
+
+## Wydania DNS
+
+Tag Git vMAJOR.MINOR.PATCH wskazuje commit wydania. GitHub Release powstaje po walidacji i publikacji obrazu, a jego notatki podają niezmienny digest i odsyłacz do przebiegu.
