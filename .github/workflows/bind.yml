@@ -185,6 +185,7 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.obraz.outputs.tag }}
+      digest: ${{ steps.obraz.outputs.digest }}
     steps:
       - name: Sprawdzenie tagu i wyniku wcześniejszego TEST
         id: obraz
@@ -199,8 +200,9 @@ jobs:
           [[ $DOCKERHUB_LOGIN =~ ^[a-z0-9][a-z0-9_-]+$ ]]
           [[ $TAG =~ ^b[0-9]+-[0-9a-f]{8}$ ]]
           [[ $TARGET == Testowe || $TARGET == Produkcyjne ]]
-          curl --silent --show-error --fail --max-time 20 --output /dev/null \
-              "https://hub.docker.com/v2/repositories/$DOCKERHUB_LOGIN/dns_garus/tags/$TAG/"
+          image="$DOCKERHUB_LOGIN/dns_garus"
+          digest=$(timeout 30s docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest}}' | jq -er .digest)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
           if [[ $TARGET == Produkcyjne ]]; then
             [[ $TEST_RUN_ID =~ ^[0-9]+$ ]]
             run="repos/$GITHUB_REPOSITORY/actions/runs/$TEST_RUN_ID"
@@ -211,11 +213,18 @@ jobs:
             ' >/dev/null
             gh api "$run/jobs?filter=all" | jq -e 'any(.jobs[]; .name == "Wdrożenie i test TEST" and .conclusion == "success")' >/dev/null
             gh api "$run/artifacts?name=tested-$TAG" | jq -e --arg tag "$TAG" '
-                any(.artifacts[]; .name == ("tested-" + $tag) and (.expired | not))
+                [.artifacts[] | select(.name == ("tested-" + $tag) and (.expired | not))] | length == 1
             ' >/dev/null
-            printf 'Poprzedni TEST tagu %s: %s/%s/actions/runs/%s\n' "$TAG" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$TEST_RUN_ID"
+            proof=$(mktemp -d)
+            trap 'rm -rf -- "$proof"' EXIT
+            gh run download "$TEST_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "tested-$TAG" --dir "$proof"
+            if ! printf '%s@%s\n' "$image" "$digest" | cmp -s - "$proof/bind-test.txt"; then
+              echo 'Odmowa promocji: dowód TEST nie potwierdza bieżącego digestu obrazu.' >&2
+              exit 1
+            fi
+            printf 'Potwierdzony TEST obrazu %s@%s, przebieg %s.\n' "$image" "$digest" "$TEST_RUN_ID"
           fi
-          printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\ndigest=%s\n' "$TAG" "$digest" >> "$GITHUB_OUTPUT"
 
   test:
     name: Wdrożenie i test TEST
@@ -236,10 +245,11 @@ jobs:
         env:
           IMAGE: ${{ vars.DOCKERHUB_LOGIN }}/dns_garus
           TAG: ${{ needs.publikacja.outputs.tag || needs.wybor.outputs.tag }}
+          DIGEST: ${{ needs.publikacja.outputs.digest || needs.wybor.outputs.digest }}
           DNS_SERVER: ${{ vars.DNS_SERVER }}
         run: |
-          bash wdroz-bind.sh TEST "$IMAGE" "$TAG" "$DNS_SERVER"
-          printf '%s\n' "$IMAGE:$TAG" > bind-test.txt
+          bash wdroz-bind.sh TEST "$IMAGE" "$TAG" "$DNS_SERVER" "$DIGEST"
+          printf '%s@%s\n' "$IMAGE" "$DIGEST" > bind-test.txt
       - uses: actions/upload-artifact@v4
         with:
           name: tested-${{ needs.publikacja.outputs.tag || needs.wybor.outputs.tag }}
@@ -266,5 +276,6 @@ jobs:
         env:
           IMAGE: ${{ vars.DOCKERHUB_LOGIN }}/dns_garus
           TAG: ${{ needs.publikacja.outputs.tag || needs.wybor.outputs.tag }}
+          DIGEST: ${{ needs.publikacja.outputs.digest || needs.wybor.outputs.digest }}
           DNS_SERVER: ${{ vars.DNS_SERVER }}
-        run: bash wdroz-bind.sh PROD "$IMAGE" "$TAG" "$DNS_SERVER"
+        run: bash wdroz-bind.sh PROD "$IMAGE" "$TAG" "$DNS_SERVER" "$DIGEST"

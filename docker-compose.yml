@@ -10,7 +10,7 @@
 #   OBRAZ=login_docker_hub/dns_garus TAG=b57-1a2b3c4 docker compose up -d
 services:
   dns:
-    image: "${OBRAZ:?Ustaw zmienna OBRAZ}:${TAG:?Ustaw zmienna TAG}"
+    image: "${BIND_IMAGE:-${OBRAZ:?Ustaw zmienna OBRAZ}:${TAG:?Ustaw zmienna TAG}}"
     container_name: serwer-dns
     ports:
       - "53:53/udp"
